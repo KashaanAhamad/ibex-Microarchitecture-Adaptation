@@ -28,7 +28,10 @@ module ibex_branch_predict (
 
   // Prediction for supplied instruction
   output logic        predict_branch_taken_o,
-  output logic [31:0] predict_branch_pc_o
+  output logic [31:0] predict_branch_pc_o,
+  output logic        predict_is_branch_o,
+  output logic        predict_is_jump_o
+
 );
   import ibex_pkg::*;
 
@@ -97,4 +100,10 @@ module ibex_branch_predict (
   assign predict_branch_taken_o = fetch_valid_i & (instr_j | instr_cj | instr_b_taken);
   // Calculate target
   assign predict_branch_pc_o    = fetch_pc_i + branch_imm;
+
+  // Expose branch/jump type detection for external BHT integration
+  // Conditional branches (compressed + uncompressed)
+  assign predict_is_branch_o = fetch_valid_i & (instr_b | instr_cb);
+  // Unconditional jumps (compressed + uncompressed)
+  assign predict_is_jump_o   = fetch_valid_i & (instr_j | instr_cj);
 endmodule

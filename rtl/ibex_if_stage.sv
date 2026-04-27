@@ -122,7 +122,17 @@ module ibex_if_stage import ibex_pkg::*; #(
 
   // misc signals
   output logic                        pc_mismatch_alert_o,
-  output logic                        if_busy_o                 // IF stage is busy fetching instr
+  output logic                        if_busy_o,                 // IF stage is busy fetching instr
+
+  //BHT signals
+  input logic        bp_update_valid_i,
+  input logic [31:0] bp_update_pc_i,
+  input logic        bp_actual_taken_i,
+
+  // Adaptive predictor selector
+  input  logic       predictor_select_i,    // 1 = use BHT, 0 = use static
+  output logic       instr_bht_taken_o,     // BHT prediction (pipelined to ID)
+  output logic       instr_static_taken_o   // static prediction (pipelined to ID)
 );
 
   logic              instr_valid_id_d, instr_valid_id_q;
@@ -599,20 +609,38 @@ module ibex_if_stage import ibex_pkg::*; #(
     logic        instr_bp_taken_q, instr_bp_taken_d;
 
     logic        predict_branch_taken_raw;
+    logic        static_predict_taken;
+    logic        bht_predict_taken;
+    logic        predict_is_branch;
+    logic        predict_is_jump;
+
+    // Pipeline registers for predictor metadata (for adaptive selector)
+    logic        instr_bht_taken_q, instr_bht_taken_d;
+    logic        instr_static_taken_q, instr_static_taken_d;
+    logic        instr_skid_bht_taken_q;
+    logic        instr_skid_static_taken_q;
+
+
 
     // ID stages needs to know if branch was predicted taken so it can signal mispredicts
     if (ResetAll) begin : g_bp_taken_ra
       always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
-          instr_bp_taken_q <= '0;
+          instr_bp_taken_q     <= '0;
+          instr_bht_taken_q    <= '0;
+          instr_static_taken_q <= '0;
         end else if (if_id_pipe_reg_we) begin
-          instr_bp_taken_q <= instr_bp_taken_d;
+          instr_bp_taken_q     <= instr_bp_taken_d;
+          instr_bht_taken_q    <= instr_bht_taken_d;
+          instr_static_taken_q <= instr_static_taken_d;
         end
       end
     end else begin : g_bp_taken_nr
       always_ff @(posedge clk_i) begin
         if (if_id_pipe_reg_we) begin
-          instr_bp_taken_q <= instr_bp_taken_d;
+          instr_bp_taken_q     <= instr_bp_taken_d;
+          instr_bht_taken_q    <= instr_bht_taken_d;
+          instr_static_taken_q <= instr_static_taken_d;
         end
       end
     end
@@ -641,21 +669,27 @@ module ibex_if_stage import ibex_pkg::*; #(
     if (ResetAll) begin : g_instr_skid_ra
       always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
-          instr_skid_bp_taken_q <= '0;
-          instr_skid_data_q     <= '0;
-          instr_skid_addr_q     <= '0;
+          instr_skid_bp_taken_q      <= '0;
+          instr_skid_data_q          <= '0;
+          instr_skid_addr_q          <= '0;
+          instr_skid_bht_taken_q     <= '0;
+          instr_skid_static_taken_q  <= '0;
         end else if (instr_skid_en) begin
-          instr_skid_bp_taken_q <= predict_branch_taken;
-          instr_skid_data_q     <= fetch_rdata;
-          instr_skid_addr_q     <= fetch_addr;
+          instr_skid_bp_taken_q      <= predict_branch_taken;
+          instr_skid_data_q          <= fetch_rdata;
+          instr_skid_addr_q          <= fetch_addr;
+          instr_skid_bht_taken_q     <= bht_predict_taken;
+          instr_skid_static_taken_q  <= static_predict_taken;
         end
       end
     end else begin : g_instr_skid_nr
       always_ff @(posedge clk_i) begin
         if (instr_skid_en) begin
-          instr_skid_bp_taken_q <= predict_branch_taken;
-          instr_skid_data_q     <= fetch_rdata;
-          instr_skid_addr_q     <= fetch_addr;
+          instr_skid_bp_taken_q      <= predict_branch_taken;
+          instr_skid_data_q          <= fetch_rdata;
+          instr_skid_addr_q          <= fetch_addr;
+          instr_skid_bht_taken_q     <= bht_predict_taken;
+          instr_skid_static_taken_q  <= static_predict_taken;
         end
       end
     end
@@ -667,15 +701,63 @@ module ibex_if_stage import ibex_pkg::*; #(
       .fetch_pc_i   (fetch_addr),
       .fetch_valid_i(fetch_valid),
 
-      .predict_branch_taken_o(predict_branch_taken_raw),
-      .predict_branch_pc_o   (predict_branch_pc)
+      .predict_branch_taken_o(static_predict_taken),
+      .predict_branch_pc_o   (predict_branch_pc),
+      .predict_is_branch_o   (predict_is_branch),
+      .predict_is_jump_o     (predict_is_jump)
     );
+
+    // BHT (Branch History Table) — 2-bit saturating counter predictor
+    // Overrides static direction prediction for conditional branches
+    ibex_bht #(
+      .BHT_ENTRIES(32)
+    ) u_ibex_bht (
+      .clk_i          (clk_i),
+      .rst_ni         (rst_ni),
+      .pc_i           (fetch_addr),
+      .predict_taken_o(bht_predict_taken),
+      .update_valid_i (bp_update_valid_i),
+      .update_pc_i    (bp_update_pc_i),
+      .actual_taken_i (bp_actual_taken_i)
+    );
+
+    // Direction mux: BHT overrides static prediction for conditional branches,
+    // jumps are always predicted taken, non-branch/jump are not predicted taken.
+    // This ensures BHT can never accidentally suppress a jump.
+    // Direction mux with adaptive selection:
+    // predictor_select_i chooses between BHT and static for conditional branches.
+    // Jumps are always predicted taken. Non-branch/jump are not predicted.
+    always_comb begin
+      if (predict_is_branch) begin
+        predict_branch_taken_raw = predictor_select_i ? bht_predict_taken
+                                                      : static_predict_taken;
+      end else if (predict_is_jump) begin
+        predict_branch_taken_raw = 1'b1;
+      end else begin
+        predict_branch_taken_raw = 1'b0;
+      end
+    end
+
+
+    // ---- Debug visibility (simulation only) ----
+    // Exposes BHT internal state for waveform analysis
+    `ifndef SYNTHESIS
+    logic [1:0] debug_bht_predict_entry;  // current 2-bit counter for predicted PC
+    logic [1:0] debug_bht_update_entry;   // current 2-bit counter for update PC
+    logic       debug_bht_mispredicted;   // 1 if BHT prediction != actual outcome
+
+    assign debug_bht_predict_entry = u_ibex_bht.bht[u_ibex_bht.index_pred];
+    assign debug_bht_update_entry  = u_ibex_bht.bht[u_ibex_bht.index_update];
+    assign debug_bht_mispredicted  = bp_update_valid_i &
+                                     (u_ibex_bht.bht[u_ibex_bht.index_update][1] != bp_actual_taken_i);
+    `endif
 
     // If there is an instruction in the skid buffer there must be no branch prediction.
     // Instructions are only placed in the skid after they have been predicted to be a taken branch
     // so with the skid valid any prediction has already occurred.
     // Do not branch predict on instruction errors.
     assign predict_branch_taken = predict_branch_taken_raw & ~instr_skid_valid_q & ~fetch_err;
+
 
     assign if_instr_valid   = fetch_valid | (instr_skid_valid_q & ~nt_branch_mispredict_i);
     assign if_instr_rdata   = instr_skid_valid_q ? instr_skid_data_q : fetch_rdata;
@@ -684,17 +766,23 @@ module ibex_if_stage import ibex_pkg::*; #(
     // Don't branch predict on instruction error so only instructions without errors end up in the
     // skid buffer.
     assign if_instr_bus_err = ~instr_skid_valid_q & fetch_err;
-    assign instr_bp_taken_d = instr_skid_valid_q ? instr_skid_bp_taken_q : predict_branch_taken;
+    assign instr_bp_taken_d     = instr_skid_valid_q ? instr_skid_bp_taken_q     : predict_branch_taken;
+    assign instr_bht_taken_d    = instr_skid_valid_q ? instr_skid_bht_taken_q    : bht_predict_taken;
+    assign instr_static_taken_d = instr_skid_valid_q ? instr_skid_static_taken_q : static_predict_taken;
 
     assign fetch_ready = id_in_ready_i & ~stall_dummy_instr &
                          !(instr_gets_expanded == INSTR_EXPANDED) & ~instr_skid_valid_q;
 
-    assign instr_bp_taken_o = instr_bp_taken_q;
+    assign instr_bp_taken_o     = instr_bp_taken_q;
+    assign instr_bht_taken_o    = instr_bht_taken_q;
+    assign instr_static_taken_o = instr_static_taken_q;
 
     `ASSERT(NoPredictSkid, instr_skid_valid_q |-> ~predict_branch_taken)
     `ASSERT(NoPredictIllegal, predict_branch_taken |-> ~illegal_c_insn)
   end else begin : g_no_branch_predictor
     assign instr_bp_taken_o     = 1'b0;
+    assign instr_bht_taken_o    = 1'b0;
+    assign instr_static_taken_o = 1'b0;
     assign predict_branch_taken = 1'b0;
     assign predict_branch_pc    = 32'b0;
 
@@ -704,6 +792,15 @@ module ibex_if_stage import ibex_pkg::*; #(
     assign if_instr_bus_err = fetch_err;
     assign fetch_ready = id_in_ready_i & ~stall_dummy_instr &
                          !(instr_gets_expanded == INSTR_EXPANDED);
+
+    // Unused signals when branch predictor is disabled
+    logic unused_bp_update_valid, unused_bp_actual_taken;
+    logic [31:0] unused_bp_update_pc;
+    logic unused_predictor_select;
+    assign unused_bp_update_valid  = bp_update_valid_i;
+    assign unused_bp_update_pc     = bp_update_pc_i;
+    assign unused_bp_actual_taken  = bp_actual_taken_i;
+    assign unused_predictor_select = predictor_select_i;
   end
 
   //////////

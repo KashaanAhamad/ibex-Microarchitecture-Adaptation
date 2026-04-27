@@ -222,6 +222,19 @@ module ibex_core import ibex_pkg::*; #(
   exc_pc_sel_e exc_pc_mux_id;                  // Mux selector for exception PC
   exc_cause_t  exc_cause;                      // Exception cause
 
+  // BHT update signals (driven from ID/EX, consumed by IF stage BHT)
+  logic        bp_update_valid;
+  logic [31:0] bp_update_pc;
+  logic        bp_actual_taken;
+
+  // Adaptive predictor selector signals
+  logic        instr_bht_taken_id;     // BHT prediction stored in IF-ID pipeline
+  logic        instr_static_taken_id;  // Static prediction stored in IF-ID pipeline
+  logic        predictor_select;       // 1 = BHT, 0 = static
+  logic        bp_bht_was_correct;
+  logic        bp_static_was_correct;
+
+
   logic        instr_intg_err;
   logic        lsu_load_err, lsu_load_err_raw;
   logic        lsu_store_err, lsu_store_err_raw;
@@ -424,6 +437,15 @@ module ibex_core import ibex_pkg::*; #(
   // IF stage //
   //////////////
 
+  // BHT predictor update from ID/EX stage:
+  // perf_branch signals when a branch instruction is being executed (first cycle)
+  // branch_decision is the actual taken/not-taken result from the ALU
+  // pc_id is the PC of the resolving branch instruction
+  assign bp_update_valid = perf_branch;
+  assign bp_update_pc    = pc_id;
+  assign bp_actual_taken = branch_decision;
+
+
   ibex_if_stage #(
     .DmHaltAddr       (DmHaltAddr),
     .DmExceptionAddr  (DmExceptionAddr),
@@ -518,8 +540,39 @@ module ibex_core import ibex_pkg::*; #(
     .id_in_ready_i(id_in_ready),
 
     .pc_mismatch_alert_o(pc_mismatch_alert),
-    .if_busy_o          (if_busy)
+    .if_busy_o          (if_busy),
+
+    // BHT update signals from ID/EX stage
+    .bp_update_valid_i (bp_update_valid),
+    .bp_update_pc_i    (bp_update_pc),
+    .bp_actual_taken_i (bp_actual_taken),
+
+    // Adaptive predictor selector
+    .predictor_select_i   (predictor_select),
+    .instr_bht_taken_o    (instr_bht_taken_id),
+    .instr_static_taken_o (instr_static_taken_id)
   );
+
+  // Adaptive predictor selector: compares stored BHT/static predictions against
+  // actual branch outcome. Only updates for conditional branches (perf_branch).
+  assign bp_bht_was_correct    = (instr_bht_taken_id    == branch_decision);
+  assign bp_static_was_correct = (instr_static_taken_id == branch_decision);
+
+  if (BranchPredictor) begin : g_predictor_select
+    ibex_predictor_select #(
+      .COUNTER_WIDTH(4)
+    ) u_predictor_select (
+      .clk_i               (clk_i),
+      .rst_ni              (rst_ni),
+      .update_valid_i      (perf_branch),
+      .bht_was_correct_i   (bp_bht_was_correct),
+      .static_was_correct_i(bp_static_was_correct),
+      .select_bht_o        (predictor_select)
+    );
+  end else begin : g_no_predictor_select
+    assign predictor_select = 1'b0;
+  end
+
 
   // Core is waiting for the ISide when ID/EX stage is ready for a new instruction but none are
   // available
