@@ -166,12 +166,7 @@ module ibex_controller #(
   logic ebrk_insn;
   logic csr_pipe_flush;
   logic instr_fetch_err;
-  
-  
-  //pmu event signals
-  logic pmu_branch_event;
-  logic pmu_jump_event;
-  logic pmu_branch_mispredict_event;
+
 
 
 `ifndef SYNTHESIS
@@ -843,10 +838,7 @@ module ibex_controller #(
         ctrl_fsm_ns = RESET;
       end
     endcase
-    
-    //Assigning pmu event interface signals
-    assign pmu_branch_event = branch_set_i | branch_not_set_i;
-        
+
 
     if (~instr_exec_i) begin
       // Hold halt_if high when instr_exec_i is low to stop accepting instructions from the IF stage
@@ -911,31 +903,22 @@ module ibex_controller #(
     
    //////////
    // PMU ///
-   ////////// 
+   //////////
 
+  ibex_pmu pmu_i (
+    .clk          (clk_i),
+    .rst_n        (rst_ni),
 
-assign pmu_branch_event =
-        branch_set_i | branch_not_set_i;
+    .branch_set_i     (branch_set_i),
+    .branch_not_set_i (branch_not_set_i),
+    .jump_set_i       (jump_set_i),
+    .instr_bp_taken_i (instr_bp_taken_i),
 
-assign pmu_branch_mispredict_event =
-        nt_branch_mispredict_o ||
-        (branch_set_i && !instr_bp_taken_i);
-        
-assign pmu_jump_event = perf_jump_o;
-   
-ibex_pmu pmu_i (
-    .clk(clk_i),
-    .rst_n(rst_ni),
-
-    .branch_event_i(pmu_branch_event),
-    .branch_mispredict_event_i(pmu_branch_mispredict_event),
-    .jump_event_i(pmu_jump_event),
-
-    .branch_count_o(),
-    .branch_mispredict_count_o(),
-    .jump_count_o(),
-    .cycle_count_o()
-);
+    .branch_count_o            (),
+    .branch_mispredict_count_o (),
+    .jump_count_o              (),
+    .cycle_count_o             ()
+  );
     
 
   //////////
